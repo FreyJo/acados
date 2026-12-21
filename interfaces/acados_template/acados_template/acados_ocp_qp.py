@@ -356,6 +356,94 @@ class AcadosOcpQp:
                         if idx < self.__dims.nbu[i] or idx >= self.__dims.nb[i]:
                             raise ValueError(f"Equality constraint index {idx} at stage {i} does not correspond to x bound, this is not supported yet. Got idxe = {self.__idxe_list[i]}.")
 
+    def _copy_for_reformulation(self) -> 'AcadosOcpQp':
+        qp = AcadosOcpQp(self.N)
+        for field in self.all_fields:
+            stages = range(self.N) if field in self.dynamics_fields else range(self.N + 1)
+            for stage in stages:
+                value = getattr(self, field)[stage]
+                if value is not None:
+                    qp.set(field, stage, value.copy())
+        qp.make_consistent()
+        return qp
+
+    @staticmethod
+    def _reformulation_scalar(value, name: str) -> float:
+        value_array = np.asarray(value)
+        if value_array.size != 1:
+            raise ValueError(f"{name} must be a scalar.")
+        scalar = float(value_array.reshape(-1)[0])
+        if not np.isfinite(scalar):
+            raise ValueError(f"{name} must be finite.")
+        return scalar
+
+
+    def reformulate_with_fixed_slack(
+        self, stage: int, index: int, lower_value: float, upper_value: float
+    ) -> 'AcadosOcpQp':
+        """
+        Eliminate a slack index by fixing its lower and upper slacks separately.
+
+        The fixed slack values are substituted into the corresponding constraint
+        bounds, and the slack cost terms and variables are removed. The input QP
+        is left unchanged.
+        """
+        if not isinstance(stage, (int, np.integer)):
+            raise TypeError(f"stage must be an integer, got {type(stage)}.")
+        if stage < 0 or stage > self.N:
+            raise ValueError(f"Stage {stage} is out of bounds for N={self.N}.")
+        if not isinstance(index, (int, np.integer)):
+            raise TypeError(f"index must be an integer, got {type(index)}.")
+        fixed_lower = self._reformulation_scalar(lower_value, "lower_value")
+        fixed_upper = self._reformulation_scalar(upper_value, "upper_value")
+
+        qp = self._copy_for_reformulation()
+        ns = qp.dims.ns[stage]
+        if index < 0 or index >= ns:
+            raise ValueError(f"Slack index {index} is out of bounds for stage {stage} with ns={ns}.")
+        if qp.lls_mask[stage][index] > 0 and fixed_lower < qp.lls[stage][index]:
+            raise ValueError(
+                f"Fixed lower slack value {fixed_lower} violates its lower bound "
+                f"{qp.lls[stage][index]} at stage {stage}."
+            )
+        if qp.lus_mask[stage][index] > 0 and fixed_upper < qp.lus[stage][index]:
+            raise ValueError(
+                f"Fixed upper slack value {fixed_upper} violates its lower bound "
+                f"{qp.lus[stage][index]} at stage {stage}."
+            )
+
+        nbu, nb, ng = qp.dims.nbu[stage], qp.dims.nb[stage], qp.dims.ng[stage]
+        idxs_rev = qp.idxs_rev[stage]
+        bound_groups = (
+            (0, nbu, 'lbu', 'ubu', 'lbu_mask', 'ubu_mask'),
+            (nbu, nb, 'lbx', 'ubx', 'lbx_mask', 'ubx_mask'),
+            (nb, nb + ng, 'lg', 'ug', 'lg_mask', 'ug_mask'),
+        )
+        for start, stop, lower_field, upper_field, lower_mask_field, upper_mask_field in bound_groups:
+            lower_bounds = getattr(qp, lower_field)[stage].copy()
+            upper_bounds = getattr(qp, upper_field)[stage].copy()
+            lower_masks = getattr(qp, lower_mask_field)[stage]
+            upper_masks = getattr(qp, upper_mask_field)[stage]
+            for position in range(start, stop):
+                if idxs_rev[position] == index:
+                    local_position = position - start
+                    if lower_masks[local_position] > 0:
+                        lower_bounds[local_position] -= fixed_lower
+                    if upper_masks[local_position] > 0:
+                        upper_bounds[local_position] += fixed_upper
+            qp.set(lower_field, stage, lower_bounds)
+            qp.set(upper_field, stage, upper_bounds)
+
+        updated_idxs_rev = idxs_rev.copy()
+        updated_idxs_rev[updated_idxs_rev == index] = -1
+        updated_idxs_rev[updated_idxs_rev > index] -= 1
+        qp.set('idxs_rev', stage, updated_idxs_rev)
+        for field in ('zl', 'zu', 'Zl', 'Zu', 'lls', 'lus', 'lls_mask', 'lus_mask'):
+            qp.set(field, stage, np.delete(getattr(qp, field)[stage], index))
+
+        qp.make_consistent()
+        return qp
+
     @classmethod
     def from_dict(cls, qp_dict) -> 'AcadosOcpQp':
         staged_keys = [(key, key.rsplit('_', 1)) for key in qp_dict if '_' in key]
